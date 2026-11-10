@@ -590,10 +590,20 @@ def get_tensor_quant_params(
 
   Args:
     op_info: Aggregated information about the op (e.g., quantization config).
-    tensor_quant_config: The quantization config for the tensor.
+    tensor_quant_config: The quantization config for the tensor. Supports
+      `algorithm_params={'centered': True}` (default `False`) when `num_bits=2`,
+      `symmetric=True`, and `scale_refinement='none'` to quantize rotated
+      weights onto the centered 2-bit mid-riser grid `{-1.5, -0.5, 0.5, 1.5} *
+      scale` (`{-2, -1, 0, 1}` with `zero_point=-0.5`), as well as
+      `algorithm_params={'int2_in_int4': True}` when `num_bits=4` and
+      `symmetric=True`.
     tensor_content: The content of the tensor. When None, it means the tensor is
       not a weight tensor (e.g. static quantization).
     tensor_qsv: A dictionary containing the min/max of the tensor.
+
+  Returns:
+    The computed `UniformQuantParams`, including `hadamard` rotation metadata
+    and quantized tensor data.
 
   Raises:
     ValueError: If the blockwise quantization is requested.
@@ -604,6 +614,10 @@ def get_tensor_quant_params(
       less than 2.
     ValueError: If `int2_in_int4` is not a boolean or is enabled without
       symmetric 4-bit quantization.
+    ValueError: If `centered` is not a boolean or is enabled without symmetric
+      2-bit quantization.
+    ValueError: If `scale_refinement` is not in `VALID_SCALE_REFINEMENTS`, or
+      if `scale_refinement="mse_grid"` is used with centered INT2.
   """
   if tensor_content is None:
     raise ValueError("Hadamard rotation is only supported for weight tensors.")
@@ -640,7 +654,7 @@ def get_tensor_quant_params(
       sizing_mode=alg_params.get("sizing_mode", SizingMode.MIN_COMPUTE),
   )
 
-  # Get the quantized values of the rotated tensor (validates int2_in_int4).
+  # Quantize the rotated tensor (validates int2_in_int4 and centered).
   qparams = octav.get_tensor_quant_params(
       op_info, tensor_quant_config, w_rotated, tensor_qsv
   )
@@ -650,6 +664,11 @@ def get_tensor_quant_params(
     raise ValueError(
         f"Unsupported scale_refinement: {scale_refinement!r}. Expected one of"
         f" {VALID_SCALE_REFINEMENTS}."
+    )
+  if scale_refinement == "mse_grid" and not np.all(qparams.zero_point == 0):
+    raise ValueError(
+        'scale_refinement="mse_grid" does not support centered INT2 yet.'
+        ' Set scale_refinement="none".'
     )
   if scale_refinement == "mse_grid":
     qparams = _refine_quant_params_mse(
