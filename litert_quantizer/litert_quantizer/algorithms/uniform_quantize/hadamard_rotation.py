@@ -33,7 +33,7 @@ Y = X * W^T = (X * H) * (W * H)^T
 
 import dataclasses
 import enum
-from typing import Any, Optional
+from typing import Any
 import numpy as np
 from litert_quantizer import qtyping
 from litert_quantizer.algorithms.uniform_quantize import octav
@@ -64,31 +64,20 @@ DECOMPOSED_ALGORITHM_KEY = "DECOMPOSED_HADAMARD_ROTATION"
 _HYBRID_MAX_DIM = 48
 
 
-class _AutoLowerNameEnum(enum.Enum):
-  """Enum base whose `enum.auto()` values are lowercase member names."""
-
-  @staticmethod
-  def _generate_next_value_(
-      name: str, start: int, count: int, last_values: list[str]
-  ) -> str:
-    del start, count, last_values
-    return name.lower()
-
-
 @enum.unique
-class QInitMode(_AutoLowerNameEnum):
+class QInitMode(enum.Enum):
   """Cross-block orthogonal matrix initializer mode (`Q_1` in `(Q_1, H_d)`)."""
 
-  NONE = enum.auto()
-  AUTO = enum.auto()
+  NONE = "none"
+  AUTO = "auto"
 
 
 @enum.unique
-class SizingMode(_AutoLowerNameEnum):
+class SizingMode(enum.Enum):
   """Hadamard block size (`d`) strategy for `QInitMode.AUTO`."""
 
-  MIN_COMPUTE = enum.auto()
-  MAX_POWER_OF_TWO = enum.auto()
+  MIN_COMPUTE = "min_compute"
+  MAX_POWER_OF_TWO = "max_power_of_two"
 
 
 VALID_SCALE_REFINEMENTS = ("none", "mse_grid")
@@ -115,7 +104,7 @@ def _as_non_bool_int(value: _IntLike, name: str) -> int:
 
 
 def _get_max_hadamard_size(
-    dim: _IntLike, max_size: Optional[_IntLike] = None
+    dim: _IntLike, max_size: _IntLike | None = None
 ) -> int:
   """Returns the largest power of 2 that divides `dim`, capped at `max_size`.
 
@@ -152,7 +141,7 @@ def _get_max_hadamard_size(
 
 def _select_kronecker_hadamard_size(
     dim: _IntLike,
-    max_size: Optional[_IntLike] = None,
+    max_size: _IntLike | None = None,
     sizing_mode: SizingMode | str = SizingMode.MIN_COMPUTE,
 ) -> int:
   """Selects power-of-2 divisor `d | dim` using the specified `sizing_mode`."""
@@ -176,7 +165,7 @@ def _select_kronecker_hadamard_size(
 
 def get_hadamard_block_size(
     dim: _IntLike,
-    max_hadamard_size: Optional[_IntLike] = None,
+    max_hadamard_size: _IntLike | None = None,
     q_init_mode: QInitMode | str = QInitMode.NONE,
     sizing_mode: SizingMode | str = SizingMode.MIN_COMPUTE,
 ) -> int:
@@ -291,7 +280,7 @@ def make_cross_block_matrix(
     m: _IntLike,
     q_init_mode: QInitMode | str,
     seed: _IntLike = 0,
-) -> Optional[np.ndarray]:
+) -> np.ndarray | None:
   """Constructs the cross-block orthogonal matrix `Q_1` of shape `(m, m)`.
 
   Exposes the deterministic cross-block orthogonal factor `Q_1` used by 2-stage
@@ -479,8 +468,7 @@ def _quantize_mse_chunk(
     Quantized float32 codes matching `w_chunk` shape.
   """
   if int2_in_int4:
-    # pylint: disable-next=protected-access
-    return octav._to_odd_int4_codes(w_chunk, s_chunk).astype(np.float32)
+    return octav.to_odd_int4_codes(w_chunk, s_chunk).astype(np.float32)
   return np.clip(np.rint(w_chunk / s_chunk), qmin, qmax)
 
 
@@ -580,8 +568,8 @@ def _refine_quant_params_mse(
 def get_tensor_quant_params(
     op_info: qtyping.OpInfo,
     tensor_quant_config: qtyping.TensorQuantizationConfig,
-    tensor_content: Optional[np.ndarray] = None,
-    tensor_qsv: Optional[dict[str, Any]] = None,
+    tensor_content: np.ndarray | None = None,
+    tensor_qsv: dict[str, Any] | None = None,
 ) -> qtyping.UniformQuantParams:
   """Returns the quantization parameters for a tensor.
 
@@ -679,7 +667,7 @@ def _materialize_fully_connected(
     graph_info: qtyping.GraphInfo,
     tensor_quant_params_cache: common_utils.TensorQuantParamsCache,
     is_decomposed: bool = False,
-    tensor_name_to_qsv: Optional[dict[str, Any]] = None,  # pylint: disable=unused-argument
+    tensor_name_to_qsv: dict[str, Any] | None = None,
 ) -> list[qtyping.TensorTransformationParams]:
   """Materialize the fully_connected op.
 
@@ -697,6 +685,7 @@ def _materialize_fully_connected(
     Quantization configuration for the tensors associated with the op (e.g.,
     weights, bias).
   """
+  del tensor_name_to_qsv
   if op_info.op_quant_config.weight_tensor_config is None:
     raise ValueError(
         "Weight tensor quantization config is not provided for Hadamard"
@@ -806,7 +795,7 @@ def materialize_fully_connected_custom_op(
     op_info: qtyping.OpInfo,
     graph_info: qtyping.GraphInfo,
     tensor_quant_params_cache: common_utils.TensorQuantParamsCache,
-    tensor_name_to_qsv: Optional[dict[str, Any]] = None,
+    tensor_name_to_qsv: dict[str, Any] | None = None,
 ) -> list[qtyping.TensorTransformationParams]:
   return _materialize_fully_connected(
       op_info,
@@ -821,7 +810,7 @@ def materialize_fully_connected_decomposed(
     op_info: qtyping.OpInfo,
     graph_info: qtyping.GraphInfo,
     tensor_quant_params_cache: common_utils.TensorQuantParamsCache,
-    tensor_name_to_qsv: Optional[dict[str, Any]] = None,
+    tensor_name_to_qsv: dict[str, Any] | None = None,
 ) -> list[qtyping.TensorTransformationParams]:
   return _materialize_fully_connected(
       op_info,
@@ -837,7 +826,7 @@ def _materialize_embedding_lookup(
     graph_info: qtyping.GraphInfo,
     tensor_quant_params_cache: common_utils.TensorQuantParamsCache,
     is_decomposed: bool = False,
-    tensor_name_to_qsv: Optional[dict[str, Any]] = None,  # pylint: disable=unused-argument
+    tensor_name_to_qsv: dict[str, Any] | None = None,
 ) -> list[qtyping.TensorTransformationParams]:
   """Materialize the embedding_lookup op.
 
@@ -855,6 +844,7 @@ def _materialize_embedding_lookup(
     Quantization configuration for the tensors associated with the op (e.g.,
     weights, bias).
   """
+  del tensor_name_to_qsv
   op_tensor_params = []
 
   # Materialize lookup.
@@ -945,7 +935,7 @@ def materialize_embedding_lookup_custom_op(
     op_info: qtyping.OpInfo,
     graph_info: qtyping.GraphInfo,
     tensor_quant_params_cache: common_utils.TensorQuantParamsCache,
-    tensor_name_to_qsv: Optional[dict[str, Any]] = None,
+    tensor_name_to_qsv: dict[str, Any] | None = None,
 ) -> list[qtyping.TensorTransformationParams]:
   return _materialize_embedding_lookup(
       op_info,
@@ -960,7 +950,7 @@ def materialize_embedding_lookup_decomposed(
     op_info: qtyping.OpInfo,
     graph_info: qtyping.GraphInfo,
     tensor_quant_params_cache: common_utils.TensorQuantParamsCache,
-    tensor_name_to_qsv: Optional[dict[str, Any]] = None,
+    tensor_name_to_qsv: dict[str, Any] | None = None,
 ) -> list[qtyping.TensorTransformationParams]:
   return _materialize_embedding_lookup(
       op_info,
