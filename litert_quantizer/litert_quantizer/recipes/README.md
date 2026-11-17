@@ -48,6 +48,22 @@ class, with the following exceptions:
 *   `algorithm_params` is an optional dictionary of algorithm-specific options
     on `weight_tensor_config` (or `activation_tensor_config`), such as:
 
+    *   `"centered"` (`bool`, default `true` for symmetric signed 2-bit weights
+        when `algorithm_key` is `"OCTAV"`, `"HADAMARD_ROTATION"`, or
+        `"DECOMPOSED_HADAMARD_ROTATION"`, `false` for
+        `"min_max_uniform_quantize"` and all other configs): Supported for
+        signed symmetric 2-bit weights under those algorithms. Quantizes weights
+        to the 4-level grid `{-1.5, -0.5, 0.5, 1.5} * scale` (`zero_point =
+        -0.5`), stored as `INT2` with `BlockwiseQuantization`. Needs TFLite
+        2.23+, and XNNPACK doesn't delegate it. Set `"centered": false` for
+        legacy `zero_point = 0` 2-bit quantization, where XNNPACK runs
+        `"CHANNELWISE"` dynamic-range `FULLY_CONNECTED` if the number of input
+        channels is a multiple of 4. When validating models with centered `INT2`
+        (`block_shape`) weights, pass `validate_output_tensors_only=True` to
+        `Quantizer.validate()`: until TFLite's Python `get_tensor_details()`
+        exposes `block_shape` parameters, weight-tensor validation compares raw
+        integer codes instead of dequantized floats.
+
     *   `"int2_in_int4"` (`bool`, default `false`): Supported when
         `algorithm_key` is `"OCTAV"` (or an algorithm that delegates weight
         quantization to OCTAV, such as `"HADAMARD_ROTATION"` or
