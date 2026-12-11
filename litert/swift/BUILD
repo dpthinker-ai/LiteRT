@@ -93,7 +93,6 @@ swift_interop_hint(
 swift_library(
     name = "LiteRT_Swift",
     srcs = glob(["Sources/LiteRT/*.swift"]),
-    copts = ["-enable-testing"],
     module_name = "LiteRT",
     deps = [
         ":CLiteRT_objc",
@@ -290,7 +289,10 @@ apple_static_xcframework(
         "simulator": [
             "arm64",
         ],
-        "device": ["arm64"],
+        "device": [
+            "arm64",
+            "arm64e",
+        ],
     },
     minimum_os_versions = {"ios": "15.0"},
     deps = [
@@ -313,7 +315,10 @@ apple_static_xcframework(
         "simulator": [
             "arm64",
         ],
-        "device": ["arm64"],
+        "device": [
+            "arm64",
+            "arm64e",
+        ],
     },
     minimum_os_versions = {"ios": "15.0"},
     public_hdrs = [
@@ -362,7 +367,10 @@ apple_static_xcframework(
             "x86_64",
             "arm64",
         ],
-        "device": ["arm64"],
+        "device": [
+            "arm64",
+            "arm64e",
+        ],
     },
     minimum_os_versions = {"ios": "15.0"},
     public_hdrs = [
@@ -390,7 +398,10 @@ apple_static_xcframework(
             "x86_64",
             "arm64",
         ],
-        "device": ["arm64"],
+        "device": [
+            "arm64",
+            "arm64e",
+        ],
     },
     minimum_os_versions = {"ios": "15.0"},
     public_hdrs = [
@@ -439,6 +450,7 @@ apple_xcframework(
         ],
         "device": [
             "arm64",
+            "arm64e",
         ],
     },
     minimum_os_versions = {
@@ -470,6 +482,7 @@ apple_static_xcframework(
         ],
         "device": [
             "arm64",
+            "arm64e",
         ],
     },
     minimum_os_versions = {
