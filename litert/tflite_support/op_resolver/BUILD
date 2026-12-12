@@ -58,6 +58,33 @@ cc_library(
     ],
 )
 
+# ABI-safe TFLite Opaque C API (`TfLiteOperator`, `TfLiteOpaque*`,
+# `TfLiteIntArray*`) for implementing custom ops registered via
+# `SetOpaqueOpResolver` / `LiteRtSetOpResolverOption`.
+#
+# Under `--define=litert_runtime_link_mode=dynamic`, all `TfLiteOperator*`,
+# `TfLiteOpaque*`, and `TfLiteIntArray*` symbols resolve dynamically from
+# `libLiteRt.so` without statically compiling `c_api_opaque` into the caller.
+cc_library(
+    name = "tflite_opaque_c_api",
+    hdrs = [
+        "//tflite:builtin_ops.h",
+        "//tflite/c:tensorflowlite_c_api_hdrs_filegroup",
+        "//tflite/core/c:headers_filegroup",
+    ],
+    deps = select({
+        "//litert:litert_runtime_link_mode_dynamic": [
+            "//litert/c:litert_runtime_c_api_shared_lib",
+        ],
+        "//litert:litert_runtime_link_mode_none": [],
+        "//conditions:default": [
+            "//tflite:builtin_ops",
+            "//tflite/c:c_api_opaque",
+            "//tflite/c:common",
+        ],
+    }),
+)
+
 gen_selected_ops(
     name = "simple_model_selected_ops",
     model = [
@@ -73,6 +100,9 @@ cc_test(
     ],
     copts = select({
         "//litert/build_common:litert_disable_cpu": ["-DLITERT_DISABLE_CPU"],
+        "//conditions:default": [],
+    }) + select({
+        "//litert:litert_runtime_link_mode_dynamic": ["-DLITERT_DYNAMIC_RUNTIME"],
         "//conditions:default": [],
     }),
     data = [
@@ -100,12 +130,15 @@ cc_test(
             "//litert/c:litert_common",
         ],
         "//conditions:default": [
+            ":tflite_opaque_c_api",
             "//litert/cc:litert_buffer_ref",
+            "//litert/cc:litert_element_type",
             "//litert/cc:litert_expected",
-            "//tflite:builtin_ops",
+            "//litert/cc:litert_layout",
+            "//litert/cc:litert_ranked_tensor_type",
+            "//litert/cc:litert_string_util",
+            "//litert/cc:litert_tensor_buffer_types",
             "//tflite/converter/schema:schema_fbs",
-            "//tflite/core/c:private_c_api_opaque_without_op_resolver",
-            "//tflite/core/c:private_common",
             "@com_google_absl//absl/cleanup",
             "@flatbuffers",
         ],
@@ -121,6 +154,9 @@ litert_cc_test(
     build_include = "cpu_only",
     copts = select({
         "//litert/build_common:litert_disable_cpu": ["-DLITERT_DISABLE_CPU"],
+        "//conditions:default": [],
+    }) + select({
+        "//litert:litert_runtime_link_mode_dynamic": ["-DLITERT_DYNAMIC_RUNTIME"],
         "//conditions:default": [],
     }),
     cpu_backend = "selective",
@@ -154,12 +190,15 @@ litert_cc_test(
             "//litert/c:litert_common",
         ],
         "//conditions:default": [
+            ":tflite_opaque_c_api",
             "//litert/cc:litert_buffer_ref",
+            "//litert/cc:litert_element_type",
             "//litert/cc:litert_expected",
-            "//tflite:builtin_ops",
+            "//litert/cc:litert_layout",
+            "//litert/cc:litert_ranked_tensor_type",
+            "//litert/cc:litert_string_util",
+            "//litert/cc:litert_tensor_buffer_types",
             "//tflite/converter/schema:schema_fbs",
-            "//tflite/core/c:private_c_api_opaque_without_op_resolver",
-            "//tflite/core/c:private_common",
             "@com_google_absl//absl/cleanup",
             "@flatbuffers",
         ],
