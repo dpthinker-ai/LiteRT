@@ -54,8 +54,6 @@ build --repo_env=USE_PYWRAP_RULES=True
 build --copt=-DGRPC_BAZEL_BUILD
 build --host_copt=-DGRPC_BAZEL_BUILD
 # GCC/Clang-specific flags: only apply on non-Windows platforms.
-# Each platform already specifies its own C++ standard (see below).
-build:linux --cxxopt=-std=gnu++17
 build:linux --cxxopt=-fpermissive
 build:linux --host_cxxopt=-fpermissive
 build:macos --cxxopt=-fpermissive
@@ -132,8 +130,16 @@ build --incompatible_enforce_config_setting_visibility
 
 # Build with the real TensorFlow instead of the `@org_tensorflow` shim. The
 # converter and the tflite/testing tests need it.
+# TensorFlow requires C++20; on Linux, LLVM 22 + static libc++ keeps wheels
+# manylinux_2_27-compatible.
 common:with_tensorflow --repo_env=LITERT_WITH_TENSORFLOW=1
+common:with_tensorflow --repo_env=LLVM_VERSION=22
+common:with_tensorflow --repo_env=SYSROOT_DIST=linux_glibc_2_27
+build:with_tensorflow --@rules_ml_toolchain//common:stdlib=libc++
+build:with_tensorflow --@rules_ml_toolchain//common:static_libcxx=true
 build:with_tensorflow --define=litert_prefixes="external/org_tensorflow/"
+build:with_tensorflow --cxxopt=-std=c++20
+build:with_tensorflow --host_cxxopt=-std=c++20
 
 # LiteRT Converter build options
 build:litert_converter --config=with_tensorflow
@@ -219,7 +225,6 @@ build:macos_wheel --config=macos
 # Settings for MacOS on ARM CPUs.
 build:macos_arm64 --config=macos
 build:macos_arm64 --cpu=darwin_arm64
-build:macos_arm64 --cxxopt=-std=gnu++17
 build:macos_arm64 --macos_minimum_os=11.0
 build:macos_arm64 --platforms=@build_bazel_apple_support//platforms:macos_arm64
 
@@ -468,17 +473,15 @@ build:macos --define=INCLUDEDIR=$(PREFIX)/include
 build:macos --define=PROTOBUF_INCLUDE_PATH=$(PREFIX)/include
 # TF_SYSTEM_LIBS do not work on windows.
 
-# By default, build TF in C++ 17 mode.
+# C++ standard per platform. Linux relies on the toolchain default (C++17) so
+# `--config=with_tensorflow` can enable C++20 without being overridden by
+# `--enable_platform_specific_config`.
 build:android --cxxopt=-std=c++17
 build:android --host_cxxopt=-std=c++17
 build:ios --cxxopt=-std=c++17
 build:ios --host_cxxopt=-std=c++17
-build:linux --cxxopt=-std=c++17
-build:linux --host_cxxopt=-std=c++17
-build:macos --cxxopt=-std=c++17
-build:macos --host_cxxopt=-std=c++17
-build:macos_arm64 --cxxopt=-std=c++17
-build:macos_arm64 --host_cxxopt=-std=c++17
+build:macos --cxxopt=-std=c++20
+build:macos --host_cxxopt=-std=c++20
 build:windows --cxxopt=/std:c++20
 build:windows --host_cxxopt=/std:c++20
 # Protobuf v6.31.1 uses incomplete (forward-declared) types as value types in
