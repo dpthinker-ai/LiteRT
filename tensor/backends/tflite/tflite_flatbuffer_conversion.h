@@ -35,6 +35,7 @@ limitations under the License.
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
+#include "tensor/internal/graph_traversal.h"
 #include "tensor/internal/mixin.h"
 #include "tensor/tensor.h"
 #include "tflite/c/c_api_types.h"
@@ -113,6 +114,11 @@ class ModelFactory {
   absl::Status AddExternalBufferMap(
       const ExternalBufferMap& external_buffer_map);
 
+  // Sets the op ordering for subsequent AddSubgraph/AddSignature calls.
+  void SetExecutionPlanOrder(ExecutionPlanOrder order) {
+    execution_plan_order_ = order;
+  }
+
  protected:
   // Explores a new subgraph that is reachable from the given output tensors.
   absl::Status Explore(std::vector<TensorHandle> outputs);
@@ -171,17 +177,27 @@ class ModelFactory {
     std::vector<uint32_t> auto_named_tensor_indices;
   };
 
+  enum class ImplicitOutputPolicy { kInclude, kOmit };
+
   uint32_t GetOrRegisterScopeId(const std::shared_ptr<graph::Scope>& scope);
   std::vector<uint8_t> EncodeScopesMetadata() const;
 
   std::optional<uint32_t> GetExternalBufferId(
       const graph::Tensor& tensor) const;
 
+  absl::StatusOr<int> AddSubgraphInternal(
+      std::vector<TensorHandle> outputs,
+      ImplicitOutputPolicy implicit_output_policy);
+  absl::StatusOr<int> AddSubgraphInternal(
+      std::vector<TensorHandle> inputs, std::vector<TensorHandle> outputs,
+      ImplicitOutputPolicy implicit_output_policy);
+
   LinkedFlatHashMap<graph::Tensor, TensorSerializationInfo> tensors_;
   LinkedFlatHashMap<std::shared_ptr<graph::Operation>, OpSerializationInfo>
       operations_;
   std::vector<const graph::Operation*> execution_plan_;
   std::vector<graph::Tensor> requested_outputs_;
+  ImplicitOutputPolicy implicit_output_policy_ = ImplicitOutputPolicy::kInclude;
   LinkedFlatHashMap<std::shared_ptr<Buffer>, BufferSerializationInfo> buffers_;
   std::deque<std::shared_ptr<Buffer>> buffer_list_;
   absl::flat_hash_map<uint64_t, std::shared_ptr<Buffer>>
@@ -194,6 +210,7 @@ class ModelFactory {
   std::vector<SerializedScopeRecord> serialized_scopes_;
   std::vector<SubgraphScopeSerializationInfo> subgraph_scope_infos_;
   bool scopes_metadata_serialized_ = false;
+  ExecutionPlanOrder execution_plan_order_ = ExecutionPlanOrder::kPostOrderDfs;
 };
 
 class TfLiteMixinRegistrar : public graph::MixinRegistrar {
