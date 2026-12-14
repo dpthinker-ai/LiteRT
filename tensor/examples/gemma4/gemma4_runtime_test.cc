@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/backends/xnnpack/arithmetic.h"  // IWYU pragma: keep
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
@@ -42,7 +43,10 @@ limitations under the License.
 #include "tensor/examples/gemma4/host_kv_cache.h"
 #include "tensor/examples/gemma4/test_backends.h"
 #include "tensor/examples/ops/transformer/transformer_ops_xnnpack.h"  // IWYU pragma: keep
+#include "tensor/examples/utils/safetensor_loader.h"
+#include "tensor/examples/utils/safetensor_test_util.h"
 #include "tensor/examples/utils/tensor_mapping.h"
+#include "tensor/runners/xnnpack/runner.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
 #include "tensor/utils/matchers.h"
@@ -52,6 +56,8 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
+using ::testing::Each;
+using ::testing::ElementsAre;
 using ::testing::FloatNear;
 using ::testing::Pointwise;
 
@@ -138,14 +144,14 @@ absl::flat_hash_map<std::string, TensorHandle> CreateWeights(
         {config.hidden_dim, embed});
     add(absl::StrCat(prefix, ".mlp.down_proj.weight"),
         {embed, config.hidden_dim});
-    add(absl::StrCat(prefix, ".per_layer_model_projection.weight"),
-        {ple, embed});
     add(absl::StrCat(prefix, ".per_layer_input_gate.weight"), {ple, embed});
     add(absl::StrCat(prefix, ".per_layer_projection.weight"), {embed, ple});
     add(absl::StrCat(prefix, ".post_per_layer_input_norm.weight"), {embed},
         0.1f, 1.0f);
     add(absl::StrCat(prefix, ".layer_scalar"), {1}, 0.1f, 1.0f);
   }
+  add("model.per_layer_model_projection.weight",
+      {config.num_layers * ple, embed});
   add("model.per_layer_projection_norm.weight", {ple}, 0.1f, 1.0f);
   add("model.norm.weight", {embed}, 0.1f, 1.0f);
   add("model.embed_tokens.weight", {config.vocab_size, embed}, 1.0f);
@@ -205,9 +211,199 @@ absl::StatusOr<std::vector<float>> LastTokenLogits(
   return std::vector<float>(logits.begin(), logits.end());
 }
 
+// Returns `rows` x `cols` BF16 values where row `r` holds `(r + 1) * scale`,
+// which BF16 represents exactly for the tiny test vocabulary.
+std::vector<bf16_t> RowValues(const int rows, const int cols,
+                              const float scale) {
+  std::vector<bf16_t> values;
+  values.reserve(static_cast<size_t>(rows) * cols);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      values.push_back(bf16_t((r + 1) * scale));
+    }
+  }
+  return values;
+}
+
+// Writes a BF16 checkpoint with the embedding tables of `config`, plus a BF16
+// LM head if `untied_lm_head`. Row `r` of the token embeddings holds
+// `(r + 1) * 0.5` and of the LM head `(r + 1) * 2`.
+SafetensorFileGuard CreateBf16EmbeddingCheckpoint(const Config& config,
+                                                  const bool untied_lm_head) {
+  const int per_layer_dim = config.num_layers * config.per_layer_input_dim;
+  std::vector<TensorInit> tensors = {
+      {.name = "model.language_model.embed_tokens.weight",
+       .type = Type::kBF16,
+       .shape = {config.vocab_size, config.embed_dim},
+       .buffer = RowValues(config.vocab_size, config.embed_dim, 0.5f)},
+      {.name = "model.language_model.embed_tokens_per_layer.weight",
+       .type = Type::kBF16,
+       .shape = {config.vocab_size, per_layer_dim},
+       .buffer =
+           std::vector<bf16_t>(config.vocab_size * per_layer_dim, -0.25f)},
+  };
+  if (untied_lm_head) {
+    tensors.push_back(
+        {.name = "lm_head.weight",
+         .type = Type::kBF16,
+         .shape = {config.vocab_size, config.embed_dim},
+         .buffer = RowValues(config.vocab_size, config.embed_dim, 2.0f)});
+  }
+  return CreateTempSafetensor(tensors, /*quant_config_json=*/"");
+}
+
+// Returns row `row` of the FP32 `weight`.
+std::vector<float> Fp32Row(const TensorHandle& weight, const int row) {
+  const int cols = weight.GetShape()[1];
+  const LockedBufferSpan<const float> values =
+      weight.GetBufferPtr()->Lock().As<const float>();
+  return std::vector<float>(values.data() + static_cast<size_t>(row) * cols,
+                            values.data() + static_cast<size_t>(row + 1) * cols);
+}
+
+TEST(LoadWeightsAndPrepareTensorsTest, KeepsBf16EmbeddingsOnTheHost) {
+  const Config config = TinyConfig();
+  SafetensorFileGuard file =
+      CreateBf16EmbeddingCheckpoint(config, /*untied_lm_head=*/false);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      LoadedTensors loaded,
+      LoadWeightsAndPrepareTensors(std::move(loader), config,
+                                   [](LazyTensorMapping&) {}));
+
+  // The embedding tables are only read on the host, straight from the memory
+  // mapped checkpoint.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle per_layer,
+      loaded.weights.Get("model.embed_tokens_per_layer.weight"));
+  EXPECT_TRUE(per_layer.GetBufferPtr()->As<SpanCpuBuffer>().ok());
+  EXPECT_EQ(per_layer.GetType(), Type::kBF16);
+  std::vector<float> per_layer_row(config.num_layers *
+                                   config.per_layer_input_dim);
+  ASSERT_THAT(loaded.emb_per_layer_table->LookupInto(
+                  /*token_id=*/3, absl::MakeSpan(per_layer_row)),
+              IsOk());
+  EXPECT_THAT(per_layer_row, Each(-0.25f));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle embed_tokens,
+      loaded.weights.Get("model.embed_tokens.weight"));
+  EXPECT_EQ(embed_tokens.GetType(), Type::kBF16);
+  EXPECT_TRUE(embed_tokens.GetBufferPtr()->As<SpanCpuBuffer>().ok());
+  const std::vector<float> expected_row(config.embed_dim, 3.0f);
+  EXPECT_THAT(loaded.token_embedding->Lookup(/*token_id=*/5),
+              IsOkAndHolds(Pointwise(FloatNear(0.0f), expected_row)));
+
+  // The tied LM head, which the graph uses, is converted to FP32 on its own.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle lm_head,
+                                  loaded.weights.Get("lm_head.weight"));
+  EXPECT_NE(lm_head, embed_tokens);
+  EXPECT_EQ(lm_head.GetName(), "lm_head.weight");
+  EXPECT_EQ(lm_head.GetType(), Type::kFP32);
+  EXPECT_NE(lm_head.GetBufferPtr(), embed_tokens.GetBufferPtr());
+  EXPECT_THAT(Fp32Row(lm_head, /*row=*/5),
+              Pointwise(FloatNear(0.0f), expected_row));
+  // Converting the LM head left the embedding table untouched.
+  EXPECT_EQ(embed_tokens.GetType(), Type::kBF16);
+  EXPECT_THAT(loaded.token_embedding->Lookup(/*token_id=*/5),
+              IsOkAndHolds(Pointwise(FloatNear(0.0f), expected_row)));
+}
+
+TEST(LoadWeightsAndPrepareTensorsTest,
+     KeepsBf16TokenEmbeddingsOnTheHostWithUntiedLmHead) {
+  const Config config = TinyConfig();
+  SafetensorFileGuard file =
+      CreateBf16EmbeddingCheckpoint(config, /*untied_lm_head=*/true);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      LoadedTensors loaded,
+      LoadWeightsAndPrepareTensors(std::move(loader), config,
+                                   [](LazyTensorMapping&) {}));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle embed_tokens,
+      loaded.weights.Get("model.embed_tokens.weight"));
+  EXPECT_EQ(embed_tokens.GetType(), Type::kBF16);
+  EXPECT_TRUE(embed_tokens.GetBufferPtr()->As<SpanCpuBuffer>().ok());
+  const std::vector<float> expected_row(config.embed_dim, 3.0f);
+  EXPECT_THAT(loaded.token_embedding->Lookup(/*token_id=*/5),
+              IsOkAndHolds(Pointwise(FloatNear(0.0f), expected_row)));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle lm_head,
+                                  loaded.weights.Get("lm_head.weight"));
+  EXPECT_EQ(lm_head.GetType(), Type::kFP32);
+  EXPECT_THAT(Fp32Row(lm_head, /*row=*/5),
+              Pointwise(FloatNear(0.0f),
+                        std::vector<float>(config.embed_dim, 12.0f)));
+}
+
+TEST(ExecuteDecodeStepTest, RejectsEmbeddingTablesOfOtherWidths) {
+  const Config config = TinyConfig();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TinyModel model, CreateTinyModel(config));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      BuiltGraphs graphs,
+      BuildModelGraphs<XnnpackMixinTag>(config, /*input_seq_len=*/1,
+                                        model.weights));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      XnnpackRunner decode_runner,
+      XnnpackRunner::Create(graphs.decode_outputs.GetAllHandles()));
+
+  // Both scratch buffers fit the wider per-layer table (16 values), which then
+  // stands for the 8 wide token embedding table.
+  const int scratch_size = config.num_layers * config.per_layer_input_dim;
+  std::vector<float> token_embedding(scratch_size);
+  std::vector<float> per_layer_embedding(scratch_size);
+  std::vector<float> global_cos(config.global_key_size);
+  std::vector<float> global_sin(config.global_key_size);
+  std::vector<float> local_cos(config.head_dim);
+  std::vector<float> local_sin(config.head_dim);
+  DecodeTiming decode_timing;
+  EXPECT_THAT(
+      ExecuteDecodeStep(decode_runner, graphs.decode_inputs,
+                        graphs.decode_outputs, config, /*current_token=*/3,
+                        /*cache_len=*/0, *model.per_layer_embedding,
+                        *model.per_layer_embedding,
+                        absl::MakeSpan(token_embedding),
+                        absl::MakeSpan(per_layer_embedding), global_cos,
+                        global_sin, local_cos, local_sin, decode_timing),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 template <class Backend>
 class Gemma4RuntimeTest : public ::testing::Test {};
 TYPED_TEST_SUITE(Gemma4RuntimeTest, TestBackends, TestBackendNames);
+
+TYPED_TEST(Gemma4RuntimeTest, PrefillRejectsEmbeddingTablesOfOtherWidths) {
+  using Tag = typename TypeParam::Tag;
+  using Runner = typename TypeParam::Runner;
+
+  const Config config = TinyConfig();
+  const std::vector<int32_t> prompt = {2, 5, 7};
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TinyModel model, CreateTinyModel(config));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      BuiltGraphs graphs,
+      BuildModelGraphs<Tag>(config, static_cast<int>(prompt.size()),
+                            model.weights));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Runner runner, Runner::Create(graphs.prefill_outputs.GetAllHandles()));
+
+  // The token embedding table (8 wide) is narrower than the per-layer
+  // embeddings (16 wide) and the other way around.
+  PrefillTiming timing;
+  EXPECT_THAT(ExecutePrefillPass(runner, graphs.prefill_inputs,
+                                 graphs.prefill_outputs, config, prompt,
+                                 *model.token_embedding,
+                                 *model.token_embedding, timing),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ExecutePrefillPass(runner, graphs.prefill_inputs,
+                                 graphs.prefill_outputs, config, prompt,
+                                 *model.per_layer_embedding,
+                                 *model.per_layer_embedding, timing),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
 
 TYPED_TEST(Gemma4RuntimeTest, SlidingWindowDecodeMatchesFullSequencePrefill) {
   using Tag = typename TypeParam::Tag;
@@ -259,6 +455,9 @@ TYPED_TEST(Gemma4RuntimeTest, SlidingWindowDecodeMatchesFullSequencePrefill) {
     EXPECT_EQ(host_key_caches[0]->len(), std::min(prompt_len, kWindow));
     EXPECT_EQ(host_key_caches[1]->len(), prompt_len);
 
+    std::vector<float> token_embedding(config.embed_dim);
+    std::vector<float> per_layer_embedding(config.num_layers *
+                                           config.per_layer_input_dim);
     std::vector<float> global_cos(config.global_key_size);
     std::vector<float> global_sin(config.global_key_size);
     std::vector<float> local_cos(config.head_dim);
@@ -269,11 +468,12 @@ TYPED_TEST(Gemma4RuntimeTest, SlidingWindowDecodeMatchesFullSequencePrefill) {
     for (const int32_t token : decoded) {
       SCOPED_TRACE(absl::StrCat("position ", cache_len));
       ASSERT_THAT(
-          ExecuteDecodeStep(decode_runner, graphs.decode_inputs,
-                            graphs.decode_outputs, config, token, cache_len,
-                            *model.token_embedding, *model.per_layer_embedding,
-                            global_cos, global_sin, local_cos, local_sin,
-                            decode_timing),
+          ExecuteDecodeStep(
+              decode_runner, graphs.decode_inputs, graphs.decode_outputs,
+              config, token, cache_len, *model.token_embedding,
+              *model.per_layer_embedding, absl::MakeSpan(token_embedding),
+              absl::MakeSpan(per_layer_embedding), global_cos, global_sin,
+              local_cos, local_sin, decode_timing),
           IsOk());
       LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
           LockedBufferSpan<const float> decode_logits,
