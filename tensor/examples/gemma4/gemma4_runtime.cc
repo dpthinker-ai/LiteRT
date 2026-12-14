@@ -173,7 +173,7 @@ absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
   TRACE_EVENT(kTensorApiCategory, "LoadWeightsAndPrepareTensors");
   LazyTensorMapping weights(GetGemma4WeightMapping(config.num_layers),
                             std::move(loader));
-  weights.Register<Gemma4WeightHooks>(config)
+  weights.Register<Gemma4WeightHooks>()
       .Register<FallbackBF16ToFp32Hooks>();
   register_backend_hooks(weights);
   LRT_TENSOR_ASSIGN_OR_RETURN(TensorHandle embed_tokens,
@@ -273,13 +273,11 @@ absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
                              layer_kv_cache_len, head_dim}});
   }
 
-  inputs.per_layer_token_embeddings.reserve(config.num_layers);
-  for (int l = 0; l < config.num_layers; ++l) {
-    inputs.per_layer_token_embeddings.emplace_back(TensorInit{
-        .name = absl::StrCat("per_layer_token_embedding_", l),
-        .type = Type::kFP32,
-        .shape = {batch_size, input_seq_len, config.per_layer_input_dim}});
-  }
+  inputs.per_layer_token_embeddings.Set(
+      {.name = "per_layer_token_embeddings",
+       .type = Type::kFP32,
+       .shape = {batch_size, input_seq_len,
+                 config.num_layers * config.per_layer_input_dim}});
 
   return inputs;
 }
@@ -294,20 +292,31 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
   TRACE_EVENT(kTensorApiCategory, "Prefill");
   Timer::LapScope lap_scope = prefill_timing.prefill.Lap();
 
-  int seq_len = static_cast<int>(input_tokens.size());
+  // `Lookup` writes the rows with the width of the table: a table narrower than
+  // the graph inputs would leave them partly unwritten and misaligned.
+  const int64_t per_layer_inputs_dim =
+      int64_t{config.num_layers} * config.per_layer_input_dim;
+  if (token_embedding.EmbeddingDim() != config.embed_dim ||
+      emb_per_layer_table.EmbeddingDim() != per_layer_inputs_dim) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected embedding tables of widths embed_dim=%d and num_layers * "
+        "per_layer_input_dim=%d, got %d and %d.",
+        config.embed_dim, per_layer_inputs_dim, token_embedding.EmbeddingDim(),
+        emb_per_layer_table.EmbeddingDim()));
+  }
+  const size_t seq_len = input_tokens.size();
   std::vector<float> embedded_input(seq_len * config.embed_dim);
-  std::vector<std::vector<float>> per_layer_tok_embs(
-      config.num_layers,
-      std::vector<float>(seq_len * config.per_layer_input_dim));
+  // The rows of the per-layer embedding table already hold the embeddings of
+  // every layer, in the layout of the graph input.
+  std::vector<float> per_layer_tok_embs(seq_len * per_layer_inputs_dim);
   {
     TRACE_EVENT(kTensorApiCategory, "CpuPrep");
     Timer::LapScope cpu_prep_scope = prefill_timing.cpu_prep.Lap();
     LRT_TENSOR_RETURN_IF_ERROR(
         token_embedding.Lookup(input_tokens, absl::MakeSpan(embedded_input)));
 
-    LRT_TENSOR_RETURN_IF_ERROR(emb_per_layer_table.LookupPerLayer(
-        input_tokens, config.num_layers, config.per_layer_input_dim,
-        absl::MakeSpan(per_layer_tok_embs)));
+    LRT_TENSOR_RETURN_IF_ERROR(emb_per_layer_table.Lookup(
+        input_tokens, absl::MakeSpan(per_layer_tok_embs)));
   }
 
   {
@@ -315,11 +324,8 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     Timer::LapScope uploads_scope = prefill_timing.uploads.Lap();
     LRT_TENSOR_RETURN_IF_ERROR(
         runner.SetInput(inputs.embedded_input, embedded_input));
-
-    for (int l = 0; l < config.num_layers; ++l) {
-      LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(
-          inputs.per_layer_token_embeddings[l], per_layer_tok_embs[l]));
-    }
+    LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(
+        inputs.per_layer_token_embeddings, per_layer_tok_embs));
   }
 
   {
@@ -362,7 +368,6 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     std::vector<float>& local_cos, std::vector<float>& local_sin,
     DecodeTiming& decode_timing) {
   TRACE_EVENT(kTensorApiCategory, "Decode");
-  Timer::LapScope lap_scope = decode_timing.decode.Lap();
 
   // The local layers only attend to their sliding window and every key bound to
   // them is inside it (see `UpdateKvCache`), so both masks are all zeros.
@@ -373,7 +378,8 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
 
   LockedBufferSpan<const float> token_embeddings =
       LockedBufferSpan<const float>::Empty();
-  std::vector<LockedBufferSpan<const float>> token_per_layer_embs;
+  LockedBufferSpan<const float> token_per_layer_embs =
+      LockedBufferSpan<const float>::Empty();
 
   {
     TRACE_EVENT(kTensorApiCategory, "CpuPrep");
@@ -381,10 +387,8 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
 
     LRT_TENSOR_ASSIGN_OR_RETURN(token_embeddings,
                                 token_embedding_table.Lookup(current_token));
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        token_per_layer_embs,
-        emb_per_layer_table.LookupPerLayer(current_token, config.num_layers,
-                                           config.per_layer_input_dim));
+    LRT_TENSOR_ASSIGN_OR_RETURN(token_per_layer_embs,
+                                emb_per_layer_table.Lookup(current_token));
 
     RopeCosSin(/*start=*/cache_len, /*seq_len=*/1, config.global_key_size,
                config.global_base_frequency, config.global_rope_proportion,
@@ -419,12 +423,10 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     LRT_TENSOR_RETURN_IF_ERROR(
         decode_runner.SetInput(decode_inputs.rope_local_sin, local_sin));
 
-    for (int l = 0; l < config.num_layers; ++l) {
-      absl::Span<const float> layer_ple_span = absl::MakeConstSpan(
-          token_per_layer_embs[l].data(), token_per_layer_embs[l].size());
-      LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
-          decode_inputs.per_layer_token_embeddings[l], layer_ple_span));
-    }
+    absl::Span<const float> per_layer_embs_span = absl::MakeConstSpan(
+        token_per_layer_embs.data(), token_per_layer_embs.size());
+    LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
+        decode_inputs.per_layer_token_embeddings, per_layer_embs_span));
 
     LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
         decode_inputs.sliding_attention_mask, sliding_mask));
