@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -38,6 +39,7 @@ namespace litert::tensor::examples::gemma4 {
 GemmaEmbeddingTable::GemmaEmbeddingTable(TensorHandle tensor, int vocab_size,
                                          int emb_dim, Type type)
     : tensor_(std::move(tensor)),
+      buffer_(tensor_.GetBufferPtr()),
       vocab_size_(vocab_size),
       emb_dim_(emb_dim),
       type_(type) {}
@@ -119,19 +121,21 @@ namespace {
 
 // Extracts the `bit`-wide value at offset `col` from `raw_bytes`
 //
-// Note: Sub-byte data is assumed to be stored signed and in little-endian
-// order.
+// Note: Sub-byte data is assumed to be stored in little-endian order. Signed
+// values are stored in two's complement.
 constexpr int8_t ExtractPackedField(const uint8_t* const row_data,
                                     const int col, const int bits,
-                                    const int fields_per_byte) {
+                                    const int fields_per_byte,
+                                    const bool is_signed) {
   const int byte_index = col / fields_per_byte;
   const int sub_byte_index = col % fields_per_byte;
   const int shift = sub_byte_index * bits;
   const unsigned int bits_mask = (1 << bits) - 1;
   const unsigned int bits_msb = 1 << (bits - 1);
   const uint8_t field = (row_data[byte_index] >> shift) & bits_mask;
-  return (field & bits_msb) ? static_cast<int8_t>(field - (1 << bits))
-                            : static_cast<int8_t>(field);
+  return (is_signed && (field & bits_msb))
+             ? static_cast<int8_t>(field - (1 << bits))
+             : static_cast<int8_t>(field);
 }
 
 // Lookup for FP32 stored embeddings.
@@ -146,7 +150,11 @@ class Fp32GemmaEmbeddingTable : public GemmaEmbeddingTable {
   absl::StatusOr<LockedBufferSpan<const float>> Lookup(
       int32_t token_id) const override {
     token_id = ClampTokenId(token_id);
-    return locked_span_.SubSpan(token_id * emb_dim_, emb_dim_);
+    // The offset doesn't fit in an `int` for large tables, e.g. from token
+    // 199729 in the E4B per-layer embedding table (10752 columns).
+    return locked_span_.SubSpan(
+        static_cast<size_t>(token_id) * static_cast<size_t>(emb_dim_),
+        emb_dim_);
   }
 
  protected:
@@ -193,9 +201,10 @@ class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
                                 ? per_channel_quant_->zero_points
                                 : blockwise_quant_->zero_points;
     return zps.Visit(expected_zp_count_, [&](auto zp_view) {
-      if (type_ == Type::kI2 || type_ == Type::kI4) {
+      if (type_ == Type::kI2 || type_ == Type::kI4 || type_ == Type::kU4) {
         const int bits = BitSize(type_);
         const int fields_per_byte = NumElements(type_);
+        const bool is_signed = type_ != Type::kU4;
         const size_t row_byte_offset =
             static_cast<size_t>(row) * (emb_dim_ / fields_per_byte);
 
@@ -209,8 +218,9 @@ class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
 
           for (int c = 0; c < num_cols; ++c) {
             const int col = col_start + c;
-            const int8_t val = ExtractPackedField(raw_bytes + row_byte_offset,
-                                                  col, bits, fields_per_byte);
+            const int8_t val =
+                ExtractPackedField(raw_bytes + row_byte_offset, col, bits,
+                                   fields_per_byte, is_signed);
             const size_t block_in_row = col / block_size;
             const size_t block_idx = row_block_offset + block_in_row;
             const float zp = static_cast<float>(zp_view[block_idx]);
@@ -223,7 +233,7 @@ class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
           for (int c = 0; c < num_cols; ++c) {
             const int8_t val =
                 ExtractPackedField(raw_bytes + row_byte_offset, col_start + c,
-                                   bits, fields_per_byte);
+                                   bits, fields_per_byte, is_signed);
             dst[c] = (static_cast<float>(val) - zp) * scale;
           }
         }
@@ -268,6 +278,30 @@ class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
   size_t expected_zp_count_ = 0;
 };
 
+// Returns `rows * per_row`, or an error if it doesn't fit in `size_t`.
+absl::StatusOr<size_t> CheckedTableSize(int rows, uint64_t per_row) {
+  const uint64_t num_rows = static_cast<uint64_t>(rows);
+  if (per_row != 0 && num_rows > std::numeric_limits<size_t>::max() / per_row) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Embedding table size ", rows, " x ", per_row, " overflows size_t"));
+  }
+  return static_cast<size_t>(num_rows * per_row);
+}
+
+// Locks `buffer` and checks that the span holds at least `expected_bytes`.
+// `Buffer::ByteSize()` is metadata only: a buffer can report enough bytes and
+// still fail to lock or lock a shorter span.
+absl::StatusOr<LockedBufferSpan<const std::byte>> LockTable(
+    Buffer& buffer, size_t expected_bytes) {
+  LockedBufferSpan<const std::byte> locked = buffer.Lock();
+  if (locked.data() == nullptr || locked.size() < expected_bytes) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Locked embedding table holds ", locked.size(),
+                     " bytes, expected ", expected_bytes));
+  }
+  return locked;
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<GemmaEmbeddingTable>>
@@ -282,44 +316,91 @@ GemmaEmbeddingTable::Create(TensorHandle tensor, int expected_emb_dim) {
     return absl::InvalidArgumentError(
         "Embedding table dimensions must be positive");
   }
+  if (expected_emb_dim < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected embedding dimension must not be negative, got ",
+        expected_emb_dim));
+  }
 
   LRT_TENSOR_ASSIGN_OR_RETURN(Buffer & buffer, tensor.GetBuffer());
+  LRT_TENSOR_ASSIGN_OR_RETURN(const size_t buffer_bytes, buffer.ByteSize());
   const Type type = tensor.GetType();
   auto quant = tensor.GetQuantization();
 
   if (quant != nullptr) {
+    // `DecodeRow` only knows how to unpack these element types.
+    if (type != Type::kI2 && type != Type::kI4 && type != Type::kU4 &&
+        type != Type::kI8) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Unsupported quantized embedding element type: ", ToString(type)));
+    }
+    // Share the tensor's quantization parameters instead of copying them: the
+    // scales of a quantized per-layer embedding table take tens to hundreds of
+    // MiB.
     std::shared_ptr<const PerChannelAffineQuantization> per_channel_quant;
     std::shared_ptr<const BlockwiseQuantization> blockwise_quant;
-    if (auto pc = quant->As<const PerChannelAffineQuantization>(); pc.ok()) {
-      per_channel_quant = std::make_shared<PerChannelAffineQuantization>(*pc);
-    } else if (auto bw = quant->As<const BlockwiseQuantization>(); bw.ok()) {
-      bw->EnsureMaterialized();
-      blockwise_quant = std::make_shared<BlockwiseQuantization>(*bw);
+    int quantized_dimension = 0;
+    if (quant->As<const PerChannelAffineQuantization>().ok()) {
+      per_channel_quant =
+          std::static_pointer_cast<const PerChannelAffineQuantization>(quant);
+      quantized_dimension = per_channel_quant->quantized_dimension;
+    } else if (quant->As<const BlockwiseQuantization>().ok()) {
+      blockwise_quant =
+          std::static_pointer_cast<const BlockwiseQuantization>(quant);
+      blockwise_quant->EnsureMaterialized();
+      quantized_dimension = blockwise_quant->quantized_dimension;
     } else {
       return absl::InvalidArgumentError(
           "Unsupported quantization format for embedding table");
     }
+    // Each row (token) has its own scales.
+    if (quantized_dimension != 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Embedding table must be quantized along dimension 0, got ",
+          quantized_dimension));
+    }
 
-    // Tensor shapes count logical elements, including for packed INT4.
+    // Tensor shapes count logical elements, including for packed INT4. Some
+    // loaders give sub-byte tables their physical shape instead (one column
+    // per byte), which holds `fields_per_byte` logical values per column.
+    const uint64_t fields_per_byte = NumElements(type);
+    const auto is_physical_shape_of = [&](uint64_t logical_dim) {
+      return fields_per_byte > 1 &&
+             static_cast<uint64_t>(emb_dim) * fields_per_byte == logical_dim;
+    };
     int logical_emb_dim = emb_dim;
     if (expected_emb_dim > 0) {
+      if (expected_emb_dim != emb_dim &&
+          !is_physical_shape_of(static_cast<uint64_t>(expected_emb_dim))) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Embedding table has ", emb_dim, " ", ToString(type),
+            " columns, expected ", expected_emb_dim));
+      }
       logical_emb_dim = expected_emb_dim;
-    } else if (blockwise_quant != nullptr && !blockwise_quant->scales.empty() &&
-               vocab_size > 0) {
-      const int num_blocks_per_row =
-          static_cast<int>(blockwise_quant->scales.size() / vocab_size);
-      const int computed_dim = num_blocks_per_row * blockwise_quant->block_size;
-      if (computed_dim > 0) {
-        logical_emb_dim = computed_dim;
+    } else if (blockwise_quant != nullptr && blockwise_quant->block_size > 0 &&
+               !blockwise_quant->scales.empty() &&
+               blockwise_quant->scales.size() %
+                       static_cast<size_t>(vocab_size) ==
+                   0) {
+      // Without an expected dimension, the scales tell a physical shape apart
+      // from a logical one.
+      const uint64_t computed_dim =
+          static_cast<uint64_t>(blockwise_quant->scales.size() /
+                                static_cast<size_t>(vocab_size)) *
+          static_cast<uint64_t>(blockwise_quant->block_size);
+      if (is_physical_shape_of(computed_dim) &&
+          computed_dim <= std::numeric_limits<int>::max()) {
+        logical_emb_dim = static_cast<int>(computed_dim);
       }
     }
 
     // Sub-byte packed data with a dimension that isn't a multiple of the
     // elements-per-byte means either padding or rows that change mid-byte. We
     // don't support that.
-    if (type == Type::kI4 && logical_emb_dim % 2 != 0) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "INT4 embedding dimension must be even, got ", logical_emb_dim));
+    if ((type == Type::kI4 || type == Type::kU4) && logical_emb_dim % 2 != 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(ToString(type), " embedding dimension must be even, ",
+                       "got ", logical_emb_dim));
     }
     if (type == Type::kI2 && logical_emb_dim % 4 != 0) {
       return absl::InvalidArgumentError(
@@ -338,15 +419,38 @@ GemmaEmbeddingTable::Create(TensorHandle tensor, int expected_emb_dim) {
             "Invalid blockwise block_size ", blockwise_quant->block_size,
             " for embedding dimension ", logical_emb_dim));
       }
-      expected_zp_count = static_cast<size_t>(vocab_size) *
-                          (logical_emb_dim / blockwise_quant->block_size);
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          expected_zp_count,
+          CheckedTableSize(vocab_size,
+                        logical_emb_dim / blockwise_quant->block_size));
       LRT_TENSOR_RETURN_IF_ERROR(
           blockwise_quant->zero_points.Validate<float>(expected_zp_count));
     }
+    // `DecodeRow` reads one scale per row (per-channel) or per block
+    // (blockwise).
+    const size_t num_scales = per_channel_quant != nullptr
+                                  ? per_channel_quant->scales.size()
+                                  : blockwise_quant->scales.size();
+    if (num_scales != expected_zp_count) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected ", expected_zp_count,
+                       " embedding table scales, got ", num_scales));
+    }
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        const size_t expected_bytes,
+        CheckedTableSize(vocab_size, BufferSize(type, logical_emb_dim)));
+    if (buffer_bytes < expected_bytes) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Embedding table buffer holds ", buffer_bytes, " bytes, expected ",
+          expected_bytes, " for ", vocab_size, " rows of ", logical_emb_dim,
+          " ", ToString(type), " values"));
+    }
+    LRT_TENSOR_ASSIGN_OR_RETURN(LockedBufferSpan<const std::byte> locked,
+                                LockTable(buffer, expected_bytes));
 
     return std::make_unique<QuantizedGemmaEmbeddingTable>(
         std::move(tensor), vocab_size, logical_emb_dim, type,
-        buffer.Lock().As<const uint8_t>(), std::move(per_channel_quant),
+        locked.As<const uint8_t>(), std::move(per_channel_quant),
         std::move(blockwise_quant), expected_zp_count);
   }
 
@@ -355,11 +459,25 @@ GemmaEmbeddingTable::Create(TensorHandle tensor, int expected_emb_dim) {
         "Unquantized embedding table must be FP32, got ", ToString(type)));
   }
 
-  const int logical_emb_dim =
-      (expected_emb_dim > 0) ? expected_emb_dim : emb_dim;
+  // Rows are `emb_dim` values apart.
+  if (expected_emb_dim > 0 && expected_emb_dim != emb_dim) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Embedding table has ", emb_dim, " columns, expected ",
+                     expected_emb_dim));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const size_t expected_bytes,
+      CheckedTableSize(vocab_size,
+                    static_cast<uint64_t>(emb_dim) * sizeof(float)));
+  if (buffer_bytes < expected_bytes) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Embedding table buffer holds ", buffer_bytes,
+                     " bytes, expected ", expected_bytes));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(LockedBufferSpan<const std::byte> locked,
+                              LockTable(buffer, expected_bytes));
   return std::make_unique<Fp32GemmaEmbeddingTable>(
-      std::move(tensor), vocab_size, logical_emb_dim,
-      buffer.Lock().As<const float>());
+      std::move(tensor), vocab_size, emb_dim, locked.As<const float>());
 }
 
 }  // namespace litert::tensor::examples::gemma4
